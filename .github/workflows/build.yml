@@ -1,0 +1,385 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "17"}
+      - uses: subosito/flutter-action@v2
+        with: {flutter-version: "3.29.2", channel: stable}
+      - run: pip install "flet[all]==0.28.3" pillow
+
+      - name: Create app
+        env:
+          API_ID: ${{ secrets.API_ID || '37385843' }}
+          API_HASH: ${{ secrets.API_HASH || '996d40aa1fab817cfdb55dcb32fe1cba' }}
+        run: |
+          mkdir -p app/assets && cd app
+          printf 'API_ID=%s\nAPI_HASH="%s"\n' "$API_ID" "$API_HASH" > config.py
+          printf 'flet==0.28.3\ntelethon==1.40.0\nqrcode==8.0\n' > requirements.txt
+
+          cat > icon.py <<'EOF'
+          import math
+          from PIL import Image, ImageDraw
+          im = Image.new("RGB", (1024, 1024), "#3b0a0a")
+          d = ImageDraw.Draw(im)
+          gold, light = "#d4a017", "#f0c14b"
+          def dot(x, y, r, c):
+              d.ellipse((x - r, y - r, x + r, y + r), fill=c)
+          # Roman ring
+          d.ellipse((60, 60, 964, 964), outline=gold, width=26)
+          for i in range(36):
+              a = i * math.tau / 36
+              dot(512 + 415 * math.cos(a), 512 + 415 * math.sin(a), 13, gold)
+          # snake body, thin tail at the bottom
+          for i in range(600):
+              t = i / 599
+              x = 512 + 205 * math.sin(t * math.tau * 1.5)
+              y = 830 - 540 * t
+              dot(x, y, 12 + 48 * t, gold)
+              dot(x, y, (12 + 48 * t) * 0.55, light)
+          # head, eyes, tongue
+          d.line([(600, 280), (720, 270), (775, 232)], fill="#ff2b2b", width=16)
+          d.line([(720, 270), (778, 305)], fill="#ff2b2b", width=16)
+          d.ellipse((415, 210, 650, 350), fill=light, outline=gold, width=12)
+          dot(550, 252, 20, "#8c0000")
+          dot(550, 252, 7, "#000000")
+          im.save("assets/icon.png")
+          EOF
+          python icon.py && rm icon.py
+
+          cat > main.py <<'EOF'
+          import asyncio, base64, os, re, struct, zlib
+          import flet as ft
+          import qrcode
+          from telethon import TelegramClient, errors
+          from telethon.tl.functions.auth import ResendCodeRequest
+          from telethon.tl.functions.messages import CheckChatInviteRequest
+          from config import API_ID, API_HASH
+
+          MIN_SECONDS = 60
+          RED, DARK_RED, GOLD, BG = "#b3141b", "#4a0b0e", "#e0b040", "#140808"
+
+          def digits(t):
+              t = (t or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+              return re.sub(r"\D", "", t)
+
+          def phone_number(t):
+              n = digits(t)
+              if n.startswith("00"):
+                  n = n[2:]
+              if n.startswith("07") and len(n) == 11:
+                  n = "964" + n[1:]
+              return "+" + n
+
+          def qr_png(text, scale=8):
+              q = qrcode.QRCode(border=4)
+              q.add_data(text)
+              q.make(fit=True)
+              rows = q.get_matrix()
+              side = len(rows) * scale
+              raw = b"".join(
+                  (b"\x00" + b"".join((b"\x00" if c else b"\xff") * scale for c in r)) * scale
+                  for r in rows)
+              def chunk(kind, body):
+                  return (struct.pack(">I", len(body)) + kind + body
+                          + struct.pack(">I", zlib.crc32(kind + body)))
+              png = (b"\x89PNG\r\n\x1a\n"
+                     + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 0, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+              return base64.b64encode(png).decode()
+
+          def where_is_code(r):
+              kind = type(r.type).__name__
+              if "App" in kind:
+                  return "الكود وصل داخل تطبيق تيليجرام (محادثة Telegram الرسمية) وليس SMS"
+              if "Sms" in kind:
+                  return "الكود انرسل برسالة SMS"
+              if "Call" in kind:
+                  return "راح يجيك اتصال بالكود"
+              if "Email" in kind:
+                  return "الكود على الإيميل المربوط بحسابك. إذا ما عندك، استخدم QR"
+              return "تعذر تحديد مكان الكود، استخدم QR"
+
+          async def main(page: ft.Page):
+              page.title = "سبارتا"
+              page.rtl = True
+              page.theme_mode = ft.ThemeMode.DARK
+              page.theme = ft.Theme(color_scheme_seed=RED)
+              page.bgcolor = BG
+              page.scroll = ft.ScrollMode.AUTO
+              data = os.getenv("FLET_APP_STORAGE_DATA", ".")
+              client = TelegramClient(os.path.join(data, "user"), API_ID, API_HASH)
+              st = {"phone": None, "hash": None, "task": None, "qr": None}
+              store = page.client_storage
+
+              info = ft.Text("", color=GOLD, text_align=ft.TextAlign.CENTER)
+              def say(t):
+                  info.value = t
+                  page.update()
+
+              def field(label, **kw):
+                  return ft.TextField(label=label, border_radius=6, border_color=RED,
+                                      focused_border_color=GOLD, **kw)
+
+              msg = field("اكتب رسالتك", multiline=True, min_lines=6, max_lines=12,
+                          value=await store.get_async("msg") or "")
+              group = field("رابط أو معرف المجموعة", value=await store.get_async("group") or "")
+              secs = field(f"عدد الثواني (أقل شي {MIN_SECONDS})",
+                           value=await store.get_async("secs") or "3600",
+                           keyboard_type=ft.KeyboardType.NUMBER)
+              phone = field("رقم الهاتف (964...)", keyboard_type=ft.KeyboardType.PHONE)
+              code = field("الكود", visible=False, keyboard_type=ft.KeyboardType.NUMBER)
+              password = field("كلمة السر (التحقق بخطوتين)", password=True,
+                               can_reveal_password=True, visible=False)
+              qr_image = ft.Image(src_base64=qr_png("sparta"), width=260, height=260)
+              qr_box = ft.Column([
+                  ft.Row([qr_image], alignment=ft.MainAxisAlignment.CENTER),
+                  ft.Text("من الهاتف المسجل: تيليجرام ← الإعدادات ← الأجهزة ← ربط جهاز",
+                          text_align=ft.TextAlign.CENTER),
+              ], visible=False)
+
+              async def online():
+                  if not client.is_connected():
+                      await client.connect()
+
+              def guard(fn):
+                  async def wrapped(e):
+                      try:
+                          await online()
+                          await fn()
+                      except errors.FloodWaitError as x:
+                          say(f"تيليجرام يطلب تنتظر {x.seconds} ثانية")
+                      except errors.PhoneNumberInvalidError:
+                          say("الرقم غير صحيح")
+                      except errors.PhoneCodeInvalidError:
+                          say("الكود غلط")
+                      except errors.PhoneCodeExpiredError:
+                          code.visible = False
+                          say("انتهى الكود، اطلب كود جديد")
+                      except errors.PasswordHashInvalidError:
+                          say("كلمة السر غلط")
+                      except (ConnectionError, OSError):
+                          say("ماكو اتصال بالإنترنت")
+                      except Exception as x:
+                          say(f"خطأ: {x}")
+                  return wrapped
+
+              def stop_qr():
+                  if st["qr"] and not st["qr"].done():
+                      st["qr"].cancel()
+                  qr_box.visible = False
+
+              async def done():
+                  me = await client.get_me()
+                  qr_box.visible = code.visible = password.visible = False
+                  code.value = password.value = ""
+                  say(f"مسجل دخول: {me.first_name} ✅")
+
+              def need_password():
+                  qr_box.visible = False
+                  password.visible = True
+                  say("اكتب كلمة سر التحقق بخطوتين واضغط دخول")
+
+              async def watch_qr(qr):
+                  try:
+                      for _ in range(10):
+                          try:
+                              await qr.wait()
+                              return await done()
+                          except asyncio.TimeoutError:
+                              await qr.recreate()
+                              qr_image.src_base64 = qr_png(qr.url)
+                              page.update()
+                      qr_box.visible = False
+                      say("انتهى الوقت، اضغط QR مرة ثانية")
+                  except errors.SessionPasswordNeededError:
+                      need_password()
+                  except Exception as x:
+                      qr_box.visible = False
+                      say(f"فشل QR: {x}")
+
+              async def qr_login():
+                  if await client.is_user_authorized():
+                      return await done()
+                  stop_qr()
+                  code.visible = password.visible = False
+                  qr = await client.qr_login()
+                  qr_image.src_base64 = qr_png(qr.url)
+                  qr_box.visible = True
+                  say("امسح الرمز، يتجدد تلقائياً")
+                  st["qr"] = asyncio.create_task(watch_qr(qr))
+
+              async def send_code():
+                  if await client.is_user_authorized():
+                      return await done()
+                  stop_qr()
+                  number = phone_number(phone.value)
+                  if len(number) < 9:
+                      return say("اكتب رقم الهاتف مع رمز الدولة")
+                  r = await client.send_code_request(number)
+                  st["phone"], st["hash"] = number, r.phone_code_hash
+                  password.visible = False
+                  code.visible = True
+                  say(where_is_code(r))
+
+              async def resend():
+                  if not st["hash"]:
+                      return say("اطلب الكود أولاً")
+                  try:
+                      r = await client(ResendCodeRequest(st["phone"], st["hash"]))
+                  except errors.FloodWaitError:
+                      raise
+                  except errors.RPCError:
+                      return say("تيليجرام ما يسمح بإعادة الإرسال هسه، استخدم QR")
+                  st["hash"] = r.phone_code_hash
+                  say(where_is_code(r))
+
+              async def login():
+                  if await client.is_user_authorized():
+                      return await done()
+                  if password.visible:
+                      await client.sign_in(password=password.value)
+                  else:
+                      if not st["hash"]:
+                          return say("اطلب الكود أولاً")
+                      try:
+                          await client.sign_in(st["phone"], digits(code.value),
+                                               phone_code_hash=st["hash"])
+                      except errors.SessionPasswordNeededError:
+                          return need_password()
+                  await done()
+
+              def stop():
+                  if st["task"] and not st["task"].done():
+                      st["task"].cancel()
+
+              async def logout():
+                  stop()
+                  stop_qr()
+                  if await client.is_user_authorized():
+                      await client.log_out()
+                  st["hash"] = None
+                  code.visible = password.visible = False
+                  say("تم تسجيل الخروج")
+
+              async def find_chat(ref):
+                  ref = ref.strip()
+                  m = re.search(r"(?:t\.me/\+|joinchat/)([\w-]+)", ref)
+                  if m:
+                      r = await client(CheckChatInviteRequest(m[1]))
+                      if not getattr(r, "chat", None):
+                          raise ValueError("انضم للمجموعة أولاً")
+                      return r.chat
+                  return await client.get_entity(ref)
+
+              async def poster(chat, text, wait):
+                  count = 0
+                  while True:
+                      try:
+                          await online()
+                          await client.send_message(chat, text)
+                          count += 1
+                          say(f"شغال ✅ المرسل: {count}")
+                      except errors.FloodWaitError as x:
+                          await asyncio.sleep(x.seconds)
+                      except Exception as x:
+                          return say(f"توقف النشر: {x}")
+                      await asyncio.sleep(wait)
+
+              async def start():
+                  if not await client.is_user_authorized():
+                      return say("سجل دخول أولاً")
+                  wait = int(digits(secs.value) or 0)
+                  if not msg.value.strip() or not group.value.strip():
+                      return say("اكتب الرسالة وحدد المجموعة")
+                  if wait < MIN_SECONDS:
+                      return say(f"أقل فاصل {MIN_SECONDS} ثانية")
+                  chat = await find_chat(group.value)
+                  if not (await client.get_permissions(chat, "me")).is_admin:
+                      return say("لازم تكون مشرف بالمجموعة")
+                  await store.set_async("msg", msg.value)
+                  await store.set_async("group", group.value)
+                  await store.set_async("secs", str(wait))
+                  stop()
+                  st["task"] = asyncio.create_task(poster(chat, msg.value, wait))
+
+              async def halt(e):
+                  stop()
+                  say("متوقف ⏹")
+
+              def button(text, fn, icon):
+                  return ft.FilledButton(
+                      text, icon=icon, on_click=fn, height=52,
+                      style=ft.ButtonStyle(
+                          bgcolor=RED, color="#ffffff",
+                          side=ft.BorderSide(1, GOLD),
+                          shape=ft.RoundedRectangleBorder(radius=6)))
+
+              def title(text, icon):
+                  return ft.Container(
+                      ft.Row([ft.Icon(icon, color=GOLD),
+                              ft.Text(text, size=18, weight=ft.FontWeight.BOLD),
+                              ft.Icon(icon, color=GOLD)],
+                             alignment=ft.MainAxisAlignment.CENTER),
+                      bgcolor=DARK_RED, padding=10,
+                      border=ft.border.symmetric(vertical=ft.BorderSide(6, GOLD)))
+
+              tabs = [
+                  [title("الرسالة", ft.Icons.HISTORY_EDU), msg,
+                   button("ابدأ الإرسال", guard(start), ft.Icons.SEND),
+                   button("إيقاف", halt, ft.Icons.STOP)],
+                  [title("الإعدادات", ft.Icons.ACCOUNT_BALANCE), group, secs,
+                   ft.Text("الإعدادات تنحفظ عند بدء الإرسال")],
+                  [title("تسجيل الدخول", ft.Icons.SHIELD),
+                   button("دخول برمز QR", guard(qr_login), ft.Icons.QR_CODE),
+                   qr_box, ft.Divider(color=GOLD),
+                   phone, button("إرسال الكود", guard(send_code), ft.Icons.SMS),
+                   code, button("إعادة إرسال الكود", guard(resend), ft.Icons.REFRESH),
+                   password, button("دخول", guard(login), ft.Icons.LOGIN),
+                   button("خروج", guard(logout), ft.Icons.LOGOUT)],
+              ]
+              views = [ft.Column(c, spacing=14, visible=i == 0,
+                                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+                       for i, c in enumerate(tabs)]
+
+              def switch(e):
+                  for i, v in enumerate(views):
+                      v.visible = i == page.navigation_bar.selected_index
+                  page.update()
+
+              page.navigation_bar = ft.NavigationBar(
+                  on_change=switch, bgcolor=DARK_RED, indicator_color=RED,
+                  destinations=[
+                      ft.NavigationBarDestination(icon=ft.Icons.HISTORY_EDU, label="الرسالة"),
+                      ft.NavigationBarDestination(icon=ft.Icons.ACCOUNT_BALANCE, label="الإعدادات"),
+                      ft.NavigationBarDestination(icon=ft.Icons.SHIELD, label="تسجيل")])
+
+              header = ft.Row([
+                  ft.Icon(ft.Icons.ACCOUNT_BALANCE, color=GOLD, size=34),
+                  ft.Image(src="icon.png", width=54, height=54, border_radius=27),
+                  ft.Text("سبارتا", size=30, weight=ft.FontWeight.BOLD, color=GOLD),
+                  ft.Icon(ft.Icons.ACCOUNT_BALANCE, color=GOLD, size=34),
+              ], alignment=ft.MainAxisAlignment.CENTER)
+              page.add(ft.SafeArea(ft.Column([header, *views, info], spacing=16)))
+
+          ft.app(target=main, assets_dir="assets")
+          EOF
+          python -m py_compile main.py
+
+      - name: Build APK
+        working-directory: app
+        run: flet build apk --project sparta --org com.sparta --product "سبارتا" --source-packages pyaes -v
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sparta-apk
+          path: app/build/apk/*.apk
+          if-no-files-found: error
